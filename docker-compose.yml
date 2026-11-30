@@ -1,0 +1,158 @@
+services:
+  # ==================== 基础设施 ====================
+
+  waka-redis:
+    image: redis:7-alpine
+    container_name: waka-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    networks:
+      - waka-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  waka-postgres:
+    image: postgres:16-alpine
+    container_name: waka-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-waka}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - waka-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-waka}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==================== 沙箱服务 ====================
+
+  waka-sandbox:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: waka-sandbox
+    container_name: waka-sandbox
+    restart: "no"
+    networks:
+      - waka-network
+
+  # ==================== 外部金融 MCP & A2A 示例服务 ====================
+
+  waka-financial-mcp:
+    build:
+      context: ./examples/financial-mcp-server
+      dockerfile: Dockerfile
+    container_name: waka-financial-mcp
+    restart: unless-stopped
+    networks:
+      - waka-network
+
+  waka-financial-a2a:
+    build:
+      context: ./examples/financial-a2a-agent
+      dockerfile: Dockerfile
+    container_name: waka-financial-a2a
+    restart: unless-stopped
+    volumes:
+      - ./api/config.yaml:/app/config.yaml:ro
+    networks:
+      - waka-network
+
+  # ==================== 后端 API ====================
+
+  waka-api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: waka-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    # 如需动态创建沙箱容器，取消以下注释以挂载 Docker Socket
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./api/config.yaml:/app/config.yaml
+    depends_on:
+      waka-redis:
+        condition: service_healthy
+      waka-postgres:
+        condition: service_healthy
+    networks:
+      - waka-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/api/status"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  # ==================== 前端 UI ====================
+
+  waka-ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: /api
+    container_name: waka-ui
+    restart: unless-stopped
+    depends_on:
+      waka-api:
+        condition: service_healthy
+    networks:
+      - waka-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ==================== Nginx 网关 ====================
+
+  waka-nginx:
+    image: nginx:alpine
+    container_name: waka-nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-8088}:80"
+      # 如需启用 HTTPS，取消以下注释
+      # - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      # SSL 证书挂载（如需启用 HTTPS，取消以下注释）
+      # - ./nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      waka-ui:
+        condition: service_healthy
+      waka-api:
+        condition: service_healthy
+    networks:
+      - waka-network
+
+# ==================== 数据卷 ====================
+volumes:
+  redis_data:
+    driver: local
+  postgres_data:
+    driver: local
+
+# ==================== 网络 ====================
+networks:
+  waka-network:
+    name: waka-network
+    driver: bridge

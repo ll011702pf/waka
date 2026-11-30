@@ -1,0 +1,11 @@
+[project]
+name = "financial-mcp-server"
+version = "0.1.0"
+description = "A-share financial report MCP server powered by AkShare for WAKA"
+requires-python = ">=3.10"
+dependencies = [
+    "akshare>=1.16.0",
+    "mcp>=1.9.0,<2.0.0",
+    "pandas>=2.0.0",
+    "tabulate>=0.9.0",
+]

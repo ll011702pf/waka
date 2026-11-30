@@ -1,0 +1,19 @@
+# Secrets & local configs (DO NOT COMMIT)
+.env
+api/config.yaml
+
+# Python
+.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node / Next.js
+ui/node_modules/
+ui/.next/
+ui/out/
+
+# OS & Logs
+.DS_Store
+*.log

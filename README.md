@@ -68,8 +68,9 @@
 ```mermaid
 flowchart TD
     Start(["用户发消息 / 启动任务"]) --> CheckStatus{"检查 SessionStatus"}
-    CheckStatus -- "PENDING / RUNNING中途插话(先roll_back)" --> IDLE["IDLE 空闲"]
-    CheckStatus -- "WAITING 恢复" --> EXECUTING
+    CheckStatus -- "PENDING / COMPLETED 新对话" --> IDLE["IDLE 空闲"]
+    CheckStatus -- "RUNNING 中途插话\n(先 roll_back 清理断链 tool_calls)" --> PLANNING
+    CheckStatus -- "WAITING 恢复\n(roll_back 补全 message_ask_user tool 响应)" --> EXECUTING
 
     IDLE --> PLANNING["PLANNING 规划中\nPlannerAgent.create_plan()"]
     PLANNING -- "无步骤 / 任务不可行" --> COMPLETED

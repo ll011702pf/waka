@@ -59,26 +59,54 @@
                                                                        └──────────────┘   └──────────────┘
 ```
 
-### 2.2 核心状态机设计（6 态编排流 + 4 态会话控制）
+### 2.2 核心状态机设计（三层嵌套状态机）
 
-系统通过两层状态机驱动前后端协同与异常恢复：
+系统通过三层状态机（编排流状态 `FlowStatus` → 会话状态 `SessionStatus` → 计划/步骤/工具细分状态）协同驱动前后端交互与异常恢复：
 
-#### （1）智能体编排流状态机（`FlowStatus`）
-```text
-IDLE ──► PLANNING ──► EXECUTING ──► (compact_memory) ──► UPDATING
-                         │  ▲                               │
-            所有步骤完成 │  └───────────────────────────────┘
-                         ▼
-                    SUMMARIZING ──► COMPLETED ──► IDLE (产出 DoneEvent)
+#### （1）智能体编排流状态：`FlowStatus`（6 个核心状态）
+
+```mermaid
+flowchart TD
+    Start(["用户发消息 / 启动任务"]) --> CheckStatus{"检查 SessionStatus"}
+    CheckStatus -- "PENDING / RUNNING中途插话(先roll_back)" --> IDLE["IDLE 空闲"]
+    CheckStatus -- "WAITING 恢复" --> EXECUTING
+
+    IDLE --> PLANNING["PLANNING 规划中\nPlannerAgent.create_plan()"]
+    PLANNING -- "无步骤 / 任务不可行" --> COMPLETED
+    PLANNING -- "生成步骤列表" --> EXECUTING["EXECUTING 执行中\nReActAgent.execute_step()"]
+
+    EXECUTING -- "调 message_ask_user" --> WAIT(["挂起发出 WaitEvent\nSessionStatus 切 WAITING"])
+    EXECUTING -- "单步完成 -> compact_memory()" --> UPDATING["UPDATING 重规划\nPlannerAgent.update_plan()"]
+    UPDATING --> EXECUTING
+
+    EXECUTING -- "所有步骤完成 (get_next_step = None)" --> SUMMARIZING["SUMMARIZING 汇总交付\nReActAgent.summarize()"]
+    SUMMARIZING --> COMPLETED["COMPLETED 已完成\nPlanEvent(COMPLETED) + DoneEvent"]
+    COMPLETED --> Reset(["复位回 IDLE"])
 ```
 
-- **`PLANNING`（规划态）**：`PlannerAgent` 理解用户意图与工作语言，同步产出任务标题（`TitleEvent`）、开场回复（`MessageEvent`）及原子化步骤清单（`PlanEvent`）。
-- **`EXECUTING`（执行态）**：`ReActAgent` 逐个领取未完成步骤，自主循环调用沙箱文件/Shell/浏览器、MCP 工具或外部 A2A 专家（实时推送 `StepEvent` 与 `ToolEvent`）；若触发 `message_ask_user`，则发出 `WaitEvent` 挂起等待人工决策。**每完成一步立即执行记忆压缩**。
-- **`UPDATING`（动态重规划态）**：`PlannerAgent` 基于上一步真实产物与结果，动态裁剪冗余步骤或补充新步骤，应对外部环境不确定性。
-- **`SUMMARIZING`（汇总交付态）**：`ReActAgent` 整合全流程结论编写长文报告，并将沙箱内生成的交付物文件同步至对象存储（COS）挂载到最终消息卡片。
+| 状态 | 进入条件 | 触发的核心动作 | 产出的事件（领域事件 → SSE） | 下一跳流转 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`IDLE`** | 流对象刚创建，或上一轮任务结束复位 | 准备启动一轮新任务 | 无 | → `PLANNING` |
+| **`PLANNING`** | 从 `IDLE` 进入，或用户在 `RUNNING` 中途插话重规划 | 调用 `PlannerAgent.create_plan()` 理解意图、拆解原子步骤 | • `TitleEvent`（`title`）<br>• `MessageEvent`（`message`）<br>• `PlanEvent(CREATED)`（`plan`） | • 有步骤 → `EXECUTING`<br>• 无步骤 → `COMPLETED` |
+| **`EXECUTING`** | 规划完成、计划更新完成，或从 `WAITING` 恢复续跑 | 1. 调 `plan.get_next_step()` 取下一未完成步骤<br>2. 调 `ReActAgent.execute_step()` 迭代调用沙箱/MCP/A2A 工具<br>3. 若模型调 `message_ask_user`，立即挂起并返回<br>4. 每步结束调用 `react.compact_memory()` 压缩记忆 | • `StepEvent(STARTED)`（`step`）<br>• `ToolEvent(CALLING/CALLED)`（`tool`）<br>• `MessageEvent`（`message`）<br>• `WaitEvent(question, options)`（`wait`）<br>• `StepEvent(COMPLETED/FAILED)`（`step`）<br>• 异常时 `ErrorEvent`（`error`） | • 跑完一步 → `UPDATING`<br>• 全部跑完（`step is None`）→ `SUMMARIZING`<br>• 触发 `WaitEvent` → 挂起结束本轮流 |
+| **`UPDATING`** | `ReActAgent` 执行完一个步骤并完成记忆压缩后 | 调用 `PlannerAgent.update_plan(plan, step)`，根据刚完成的真实结果动态增删/调整剩余未完成步骤 | • `PlanEvent(UPDATED)`（`plan`） | → `EXECUTING` |
+| **`SUMMARIZING`** | `plan.get_next_step()` 返回 `None`（所有步骤均已完成） | 调用 `ReActAgent.summarize()` 汇总全流程结果，并将交付物附件同步上传至 COS（沙箱 404 时复用 COS 历史记录） | • `MessageEvent(attachments=[...])`（`message`） | → `COMPLETED` |
+| **`COMPLETED`** | 汇总完成，或规划判定无可执行步骤 | 将 `plan.status` 标记为 `COMPLETED`，重置 `self.status = IDLE`，循环结束 | • `PlanEvent(COMPLETED)`（`plan`）<br>• `DoneEvent`（`done`） | 退出 `while True` 循环并复位 `IDLE` |
 
-#### （2）外层会话状态机（`SessionStatus`）
-- `PENDING`（新建待命） / `RUNNING`（运行中，支持用户中途打断插话并自动重规划） / `WAITING`（等待人工确认或接管，恢复后直接续跑 `EXECUTING`） / `COMPLETED`（本轮闭环）。
+#### （2）外层会话状态：`SessionStatus`（4 个状态）
+
+| 状态 | 触发进入条件 | 后端行为（`PlannerReActFlow.invoke`） | 前端表现（`use-session-detail.ts`） |
+| :--- | :--- | :--- | :--- |
+| **`PENDING`** | 新建会话，尚未发过任何消息 | 直接从 `IDLE → PLANNING` 开始全新规划 | 显示首页推荐问题或空对话引导 |
+| **`RUNNING`** | 用户发送消息启动任务，或后台流正在执行 | **若此时用户中途插话发新消息**：先对 `planner` 和 `react` 调用 `roll_back()` 清理未闭合 `tool_calls`，再将流状态切回 `PLANNING` 重新规划 | 展示「正在思考中...」与停止按钮；实时渲染右侧「WAKA 的电脑」 |
+| **`WAITING`** | 执行过程中触发 `message_ask_user` 并发出 `WaitEvent` | 暂停本轮任务释放流；**当用户点击选项或回复后**：直接将流状态设为 `EXECUTING`（跳过重新规划，直接继续当前步骤） | 结束当前转圈，在输入框上方滑出**非阻塞内联确认条（`AskUserDialog`）**展示问题与快捷选项 |
+| **`COMPLETED`** | 收到 `DoneEvent` 或 `ErrorEvent` | 本轮任务流退出并持久化最终 `events` 与 `memories` | 停止转圈，展示最终回复与交付物文件卡片 |
+
+#### （3）计划、步骤与工具细分状态（驱动 UI 局部刷新）
+- **`ExecutionStatus`**（`PENDING` / `RUNNING` / `COMPLETED` / `FAILED`）：挂在 `Plan` 与 `Step` 上，驱动 `plan.get_next_step()` 选择下一个未完成步骤。
+- **`PlanEventStatus`**（`CREATED` / `UPDATED` / `COMPLETED`）：通知前端新建、刷新或完结底部任务进度条。
+- **`StepEventStatus`**（`STARTED` / `COMPLETED` / `FAILED`）：通知前端折叠/展开左侧对话流中的步骤卡片。
+- **`ToolEventStatus`**（`CALLING` / `CALLED`）：`CALLING` 时先展示「正在执行...」并预览参数；`CALLED` 后更新结果与截图/卡片内容。
 
 ---
 

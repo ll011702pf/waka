@@ -68,21 +68,22 @@
 ```mermaid
 flowchart TD
     Start(["用户发消息 / 启动任务"]) --> CheckStatus{"检查 SessionStatus"}
-    CheckStatus -- "PENDING / COMPLETED 新对话" --> IDLE["IDLE 空闲"]
-    CheckStatus -- "RUNNING 中途插话\n(先 roll_back 清理断链 tool_calls)" --> PLANNING
-    CheckStatus -- "WAITING 恢复\n(roll_back 补全 message_ask_user tool 响应)" --> EXECUTING
+    CheckStatus -- "PENDING 首次提问\n(跳过 roll_back)" --> IDLE["IDLE 空闲"]
+    CheckStatus -- "COMPLETED 续聊\n(先 roll_back 兜底清理)" --> IDLE
+    CheckStatus -- "RUNNING 中途插话\n(先 roll_back 删断链 tool_calls)" --> PLANNING
+    CheckStatus -- "WAITING 恢复\n(roll_back 补全 message_ask_user 响应)" --> EXECUTING
 
-    IDLE --> PLANNING["PLANNING 规划中\nPlannerAgent.create_plan()"]
-    PLANNING -- "无步骤 / 任务不可行" --> COMPLETED
+    IDLE -- "SessionStatus 置 RUNNING" --> PLANNING["PLANNING 规划中\nPlannerAgent.create_plan()"]
+    PLANNING -- "无步骤 / 计划为空" --> COMPLETED
     PLANNING -- "生成步骤列表" --> EXECUTING["EXECUTING 执行中\nReActAgent.execute_step()"]
 
-    EXECUTING -- "调 message_ask_user" --> WAIT(["挂起发出 WaitEvent\nSessionStatus 切 WAITING"])
+    EXECUTING -- "调 message_ask_user" --> WAIT(["发出 WaitEvent 并挂起\nSessionStatus 切 WAITING"])
     EXECUTING -- "单步完成 -> compact_memory()" --> UPDATING["UPDATING 重规划\nPlannerAgent.update_plan()"]
     UPDATING --> EXECUTING
 
     EXECUTING -- "所有步骤完成 (get_next_step = None)" --> SUMMARIZING["SUMMARIZING 汇总交付\nReActAgent.summarize()"]
     SUMMARIZING --> COMPLETED["COMPLETED 已完成\nPlanEvent(COMPLETED) + DoneEvent"]
-    COMPLETED --> Reset(["复位回 IDLE"])
+    COMPLETED --> Reset(["self.status 复位 IDLE\nSessionStatus 切 COMPLETED"])
 ```
 
 | 状态 | 进入条件 | 触发的核心动作 | 产出的事件（领域事件 → SSE） | 下一跳流转 |
